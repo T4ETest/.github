@@ -1,0 +1,173 @@
+##############################
+# Workflow: Create Release
+# Version:  0.0.9 (concept: intakedocument bij release)
+##############################
+name: Create Release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Optional version override (e.g., v1.0.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+
+    # Alleen gevuld als deze run echt een nieuwe release heeft gemaakt
+    outputs:
+      version: ${{ steps.create.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect changed files
+        id: changes
+        run: |
+          # Ask the API instead of git diff: the PR head commit is often not in the clone (squash merge, deleted branch, fork)
+          CHANGED_FILES=$(gh pr diff ${{ github.event.pull_request.number }} --name-only)
+          echo "$CHANGED_FILES"
+          echo "changelog=$(echo "$CHANGED_FILES" | grep -q 'CHANGELOG.md' && echo true || echo false)" >> $GITHUB_OUTPUT
+          echo "icon=$(echo "$CHANGED_FILES" | grep -q 'Icon.png' && echo true || echo false)" >> $GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine Version (from input or changelog)
+        if: steps.changes.outputs.changelog == 'true'
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION=$(grep -oP '^## \[\K[^]]+' CHANGELOG.md | head -n 1)
+          fi
+
+          [[ "$VERSION" != v* ]] && VERSION="v$VERSION"
+
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "VERSION_NO_V=${VERSION#v}" >> $GITHUB_ENV
+
+      - name: Determine Version (icon patch bump)
+        if: steps.changes.outputs.changelog != 'true' && steps.changes.outputs.icon == 'true'
+        run: |
+          LATEST=$(gh release list --limit 1 --json tagName -q '.[0].tagName')
+
+          if [ -z "$LATEST" ]; then
+            VERSION="v0.0.1"
+          else
+            VERSION_NO_V=${LATEST#v}
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION_NO_V"
+            PATCH=$((PATCH + 1))
+            VERSION="v$MAJOR.$MINOR.$PATCH"
+          fi
+
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "VERSION_NO_V=${VERSION#v}" >> $GITHUB_ENV
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Release Notes from CHANGELOG.md
+        if: steps.changes.outputs.changelog == 'true'
+        run: |
+          awk '/## \['"${VERSION_NO_V}"'\]/{flag=1; next} /## \[/{flag=0} flag' CHANGELOG.md > release_notes.txt
+
+          if [ ! -s release_notes.txt ]; then
+            echo "No release notes found for version ${VERSION_NO_V}."
+            exit 1
+          fi
+
+      - name: Generate Release Notes for Icon change
+        if: steps.changes.outputs.changelog != 'true' && steps.changes.outputs.icon == 'true'
+        run: |
+          echo "Patch release: updated Icon.png" > release_notes.txt
+
+      - name: Check if release exists
+        id: check_release
+        if: env.VERSION != ''
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create GitHub Release
+        id: create
+        if: env.VERSION != '' && steps.check_release.outputs.exists == 'false'
+        run: |
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --notes-file release_notes.txt
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Aparte job: gaat het bouwen van het intakedocument mis, dan staat de connectorrelease er gewoon.
+  # Moet in deze workflow staan: een release die met GITHUB_TOKEN is gemaakt, start zelf geen andere workflow.
+  intake-document:
+    needs: create-release
+    if: needs.create-release.outputs.version != ''
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout connector
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+
+      - name: Check for intake document
+        id: intake
+        run: |
+          if ls intake/INTAKE_*.md >/dev/null 2>&1; then
+            echo "found=true" >> $GITHUB_OUTPUT
+          else
+            echo "found=false" >> $GITHUB_OUTPUT
+            echo "::notice::Geen intake/INTAKE_*.md gevonden, intakedocument overgeslagen."
+          fi
+
+      - name: Checkout template and build script
+        if: steps.intake.outputs.found == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: T4ETest/.github
+          ref: main
+          path: .t4e
+          sparse-checkout: intake-template
+
+      - uses: actions/setup-python@v5
+        if: steps.intake.outputs.found == 'true'
+        with:
+          python-version: '3.12'
+
+      - name: Build Word document and add to release
+        if: steps.intake.outputs.found == 'true'
+        run: |
+          pip install -q -r .t4e/intake-template/requirements.txt
+          for md in intake/INTAKE_*.md; do
+            python .t4e/intake-template/build_intake.py "$md" --versie "$VERSION" --uit dist \
+              --template .t4e/intake-template/Tools4ever-intake.dotx
+          done
+          gh release upload "$VERSION" dist/*.docx --clobber
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Na de upload: weigert main de push, dan staat het document toch bij de release
+      - name: Replace Word document in intake folder
+        if: steps.intake.outputs.found == 'true'
+        run: |
+          cp dist/*.docx intake/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add intake/*.docx
+          git diff --cached --quiet || git commit -m "Intakedocument bijgewerkt naar $VERSION"
+          git push
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
